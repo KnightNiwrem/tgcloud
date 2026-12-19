@@ -4,7 +4,7 @@ const chain = () => new Proxy(function () {}, {
   apply: () => chain(),
 });
 export const table = (name, columns) => ({ ...columns, name });
-export const text = chain, integer = chain, json = chain, boolean = chain, index = chain;
+export const text = chain, integer = chain, json = chain, boolean = chain, blob = chain, index = chain;
 export const sql = chain(), eq = chain;
 const db = chain();
 export default db;

@@ -1,7 +1,7 @@
 import { Bot, InputFile as GrammyInputFile, type BotConfig, type Context, type StorageAdapter, type Transformer } from 'grammy';
 import type { Update } from '@grammyjs/types';
 import type { UpdatePayload, UpdateType } from './index.js';
-import { api, BotApiError, InputFile, db } from 'sdk';
+import { api, BotApiError, InputFile, db, kv, type StoreValue } from 'sdk';
 import { eq, type Column, type Table } from 'sdk/db';
 
 /**
@@ -132,6 +132,89 @@ export function dbStorage<T>(table: SessionTable): StorageAdapter<T> {
     },
     async delete(key) {
       await db.delete(table).where(eq(table.key, key));
+    },
+  };
+}
+
+export interface KvStorageOptions {
+  /**
+   * Key prefix prepended to every session key. Default: `'session:'`.
+   * Final keys (`prefix + key`) must be 1–128 characters from `A–Z a–z 0–9 _ - . : /`.
+   * Note that grammY's own `session({ prefix })` is applied before the adapter receives `key`.
+   */
+  prefix?: string;
+  /**
+   * Optional session lifetime in whole seconds (1–2,592,000 / 30 days), refreshed on every write.
+   * Omit to keep sessions until deleted.
+   */
+  ttl?: number;
+  /**
+   * Read the latest stored value on every `read()`. Consistent reads are rate-limited;
+   * enable for multi-step conversations that depend on the previous update's writes.
+   * Default: `false`. Note: neither setting makes concurrent read-modify-write updates atomic.
+   */
+  consistent?: boolean;
+}
+
+type UnsupportedSessionValue =
+  | Function
+  | Date
+  | bigint
+  | symbol
+  | ArrayBuffer
+  | ArrayBufferView
+  | ReadonlyMap<unknown, unknown>
+  | ReadonlySet<unknown>;
+
+type RoundTrippableNested<T> =
+  T extends UnsupportedSessionValue ? never :
+  T extends StoreValue | null ? T :
+  T extends readonly unknown[] ? { [K in keyof T]: RoundTrippableNested<T[K]> } :
+  T extends object ? { [K in keyof T]: RoundTrippableNested<T[K]> | undefined } :
+  never;
+
+type RoundTrippable<T> =
+  T extends null | undefined | UnsupportedSessionValue ? never :
+  T extends StoreValue ? T :
+  T extends readonly unknown[] ? { [K in keyof T]: RoundTrippableNested<T[K]> } :
+  T extends object ? { [K in keyof T]: RoundTrippableNested<T[K]> | undefined } :
+  never;
+
+/**
+ * grammY session storage backed by the platform's persistent `kv` store — no
+ * database table or migration needed. `T` must describe JSON-round-trippable
+ * data up to 64 KB (no top-level `null`/`undefined`, `Date`, `bigint`, binary
+ * buffers, `Map`, or `Set`).
+ *
+ * ```ts
+ * import { session, type Context, type SessionFlavor } from 'grammy';
+ * import { createBot, kvStorage } from '@grammyjs/tgcloud/grammy';
+ *
+ * const bot = createBot<Context & SessionFlavor<{ step: number }>>();
+ * bot.use(session({
+ *   initial: () => ({ step: 0 }),
+ *   storage: kvStorage({ consistent: true }),
+ * }));
+ * ```
+ */
+export function kvStorage<T extends string | number | boolean | object = StoreValue>(
+  ...args: [T] extends [RoundTrippable<T>] ? [options?: KvStorageOptions] : [never]
+): StorageAdapter<T> {
+  const [options] = args as [KvStorageOptions?];
+  const prefix = options?.prefix ?? 'session:';
+  const readOpts = options?.consistent ? { consistent: true } : undefined;
+  const writeOpts = options?.ttl !== undefined ? { ttl: options.ttl } : undefined;
+  return {
+    async read(key) {
+      const value = readOpts ? await kv.get(prefix + key, readOpts) : await kv.get(prefix + key);
+      return (value ?? undefined) as T | undefined;
+    },
+    async write(key, value) {
+      if (writeOpts) await kv.set(prefix + key, value as never, writeOpts);
+      else await kv.set(prefix + key, value as never);
+    },
+    async delete(key) {
+      await kv.delete(prefix + key);
     },
   };
 }

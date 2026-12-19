@@ -190,6 +190,304 @@ declare module 'sdk' {
   export class FormData {
     append(name: string, value: string | InputFile): void;
   }
+
+  // ---- Cache and key-value stores ----
+
+  type JsonValue =
+    | string | number | boolean | null
+    | JsonValue[]
+    | { [key: string]: JsonValue };
+
+  /** Default decoded store value. A missing key is reported separately as `null`. */
+  export type StoreValue =
+    | string | number | boolean
+    | JsonValue[]
+    | { [key: string]: JsonValue };
+
+  type Unsupported =
+    | Function | ArrayBuffer | ArrayBufferView
+    | ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
+
+  // Accept ordinary interfaces without requiring a string index signature.
+  // Nested `null` is valid JSON; undefined object properties disappear in JSON.
+  type SerializableNested<T> =
+    T extends Unsupported ? never :
+    T extends JsonValue | Date ? T :
+    T extends readonly unknown[] ? { [K in keyof T]: SerializableNested<T[K]> } :
+    T extends object ? { [K in keyof T]: SerializableNested<T[K]> | undefined } :
+    never;
+
+  type Serializable<T> =
+    T extends null | undefined | Unsupported ? never :
+    T extends StoreValue | Date ? T :
+    T extends readonly unknown[] ? { [K in keyof T]: SerializableNested<T[K]> } :
+    T extends object ? { [K in keyof T]: SerializableNested<T[K]> | undefined } :
+    never;
+
+  // Infer from T first. On failure, show the incompatible member at its path.
+  type Checked<T> = T & (
+    [T] extends [Serializable<T> | bigint] ? unknown : NoInfer<Serializable<T>>
+  );
+
+  type ReadShape = string | number | boolean | object;
+  type WithBigInt<T> = T extends number ? number | bigint : T;
+  type CounterValue<B extends boolean> = true extends B ? number | bigint : number;
+
+  type WidenPrimitive<T> =
+    T extends string ? string :
+    T extends number ? number :
+    T extends boolean ? boolean :
+    T;
+
+  type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
+  type WidenSingleLiteral<T> = IsUnion<T> extends true ? T : WidenPrimitive<T>;
+
+  // Normalize CAS inputs to what a subsequent read can return.
+  // BigInt widening applies at top-level numeric values, matching get<T>().
+  type StoredNested<T> =
+    T extends JsonValue | undefined ? T :
+    T extends Date ? string :
+    T extends readonly unknown[] ? { [K in keyof T]: StoredNested<T[K]> } :
+    T extends object ? { [K in keyof T]: StoredNested<T[K]> } :
+    T;
+
+  type Stored<T, B extends boolean> =
+    T extends Date ? string :
+    T extends number | bigint ? CounterValue<B> :
+    T extends string | boolean ? T :
+    T extends StoreValue ? T :
+    T extends readonly unknown[] ? { [K in keyof T]: StoredNested<T[K]> } :
+    T extends object ? { [K in keyof T]: StoredNested<T[K]> } :
+    T;
+
+  export type CompareAndSwapResult<Written, Current = Written> =
+    | { ok: true; value: Written }
+    | { ok: false; value: Current | null };
+
+  // Assume one schema per key when the two arguments agree. Widen single primitive
+  // literals on failure (e.g. `false` -> `boolean`), while preserving explicit unions
+  // (e.g. `'pending' | 'done'`). A null expectation uses the proposed schema.
+  type Current<E, V, B extends boolean> =
+    [NonNullable<E>] extends [never] ? WidenSingleLiteral<Stored<V, B>> :
+    [Stored<V, B>] extends [Stored<NonNullable<E>, B>]
+      ? WidenSingleLiteral<Stored<NonNullable<E>, B>>
+      : [WidenPrimitive<Stored<V, B>>] extends [WidenPrimitive<Stored<NonNullable<E>, B>>]
+        ? WidenPrimitive<Stored<NonNullable<E>, B>>
+        : StoreValue | CounterValue<B>;
+
+  type Swap<E, V, B extends boolean> =
+    CompareAndSwapResult<Stored<V, B>, Current<E, V, B>>;
+
+  export interface StoreWriteOptions {
+    /** Whole seconds, 1–2,592,000 (30 days). Omitting `ttl` on a write clears any prior TTL. */
+    ttl?: number;
+  }
+
+  type Precision<B extends boolean = boolean> = {
+    /** Return integers outside ±(2^53 − 1) as `bigint`. Safe integers remain `number`. */
+    bigint?: B;
+  };
+
+  type IncrementOptions =
+    | { create?: true; ttl?: number }
+    | { create?: boolean; ttl?: never };
+
+  /**
+   * Keys are 1–128 characters from `A–Z a–z 0–9 _ - . : /`.
+   * Values are JSON-serializable up to 64 KB (`Date` becomes its ISO string;
+   * top-level `bigint` is supported). Top-level `null`/`undefined` and nested
+   * `NaN`/`Infinity`/`Uint8Array`/`ArrayBuffer`/`Map`/`Set` fail at runtime.
+   * Read type arguments describe decoded values and perform no runtime validation.
+   */
+  interface Store<ReadOptions> {
+    /** Returns the stored value, or `null` if the key does not exist. */
+    get<T extends ReadShape = StoreValue>(
+      key: string,
+      options?: ReadOptions & Precision<false>,
+    ): Promise<T | null>;
+    get<T extends ReadShape = StoreValue>(
+      key: string,
+      options?: ReadOptions & Precision,
+    ): Promise<WithBigInt<T> | null>;
+
+    /** Up to 100 keys. Results follow input order, with `null` for misses. */
+    getMany<T extends ReadShape = StoreValue>(
+      keys: readonly string[],
+      options?: ReadOptions & Precision<false>,
+    ): Promise<(T | null)[]>;
+    getMany<T extends ReadShape = StoreValue>(
+      keys: readonly string[],
+      options?: ReadOptions & Precision,
+    ): Promise<(WithBigInt<T> | null)[]>;
+
+    /** Unconditional write. Resolves to `true`. */
+    set<T>(key: string, value: Checked<T>, options?: StoreWriteOptions): Promise<boolean>;
+    /** Atomically writes only if the key does not exist. Resolves to `true` if written. */
+    add<T>(key: string, value: Checked<T>, options?: StoreWriteOptions): Promise<boolean>;
+    /** Atomically writes only if the key already exists. Resolves to `true` if written. */
+    replace<T>(key: string, value: Checked<T>, options?: StoreWriteOptions): Promise<boolean>;
+    /** Deletes the key. Resolves to `true` if it existed. */
+    delete(key: string): Promise<boolean>;
+
+    /** Atomically adds an integer `delta` (default 1). Missing starts from 0; `ttl` applies only on creation. */
+    incr<B extends boolean = false>(
+      key: string,
+      delta?: number,
+      options?: Precision<B> & { create?: true; ttl?: number },
+    ): Promise<CounterValue<B>>;
+    /** With `create: false`, a missing key stays missing (`null`) and `ttl` is forbidden. */
+    incr<B extends boolean = false>(
+      key: string,
+      delta?: number,
+      options?: Precision<B> & IncrementOptions,
+    ): Promise<CounterValue<B> | null>;
+
+    /** Atomically subtracts an integer `delta` (default 1). Never creates a key; returns `null` on miss. */
+    decr<B extends boolean = false>(
+      key: string,
+      delta?: number,
+      options?: Precision<B>,
+    ): Promise<CounterValue<B> | null>;
+
+    /**
+     * Atomically replaces the value if it equals `expected` (`null` means absent).
+     * On `{ ok: false }`, retry from the returned `value`. Type inference assumes
+     * a stable schema per key when `expected` and `value` agree; use an explicit
+     * broad type if concurrent writers can store unrelated shapes under the same key.
+     */
+    compareAndSwap<E, V = E>(
+      key: string,
+      expected: Checked<E> | null,
+      value: Checked<V>,
+      options?: StoreWriteOptions & Precision<false>,
+    ): Promise<Swap<E, V, false>>;
+    compareAndSwap<E, V = E>(
+      key: string,
+      expected: Checked<E> | null,
+      value: Checked<V>,
+      options?: StoreWriteOptions & Precision,
+    ): Promise<Swap<E, V, true>>;
+  }
+
+  export interface StoreListOptions {
+    prefix?: string;
+    /** `list` accepts 1–1000 (default 100); `entries` accepts 1–100. */
+    limit?: number;
+    /** Pass back the previous cursor; a `null` cursor ends the walk. */
+    cursor?: string | null;
+  }
+
+  export interface KvReadOptions {
+    /** Read the latest value. Rate-limited; ordinary reads may lag slightly. */
+    consistent?: boolean;
+  }
+
+  /** Volatile key-value store. Entries may be evicted at any time; kept at most 30 days without `ttl`. */
+  export interface Cache extends Store<{ consistent?: never }> {}
+
+  /** Persistent key-value store. Kept until deleted or expired. Listings and consistent reads are rate-limited. */
+  export interface Kv extends Store<KvReadOptions> {
+    /** Keys in lexicographic order, optionally under `prefix`. */
+    list(options?: StoreListOptions): Promise<{ keys: string[]; cursor: string | null }>;
+    /** Key-value pairs in lexicographic order. A page may be shorter than `limit`; stop only when `cursor === null`. */
+    entries<T extends ReadShape = StoreValue>(
+      options?: StoreListOptions & Precision<false>,
+    ): Promise<{ entries: [string, T][]; cursor: string | null }>;
+    entries<T extends ReadShape = StoreValue>(
+      options?: StoreListOptions & Precision,
+    ): Promise<{ entries: [string, WithBigInt<T>][]; cursor: string | null }>;
+  }
+
+  export const cache: Cache;
+  export const kv: Kv;
+
+  export type StoreErrorType =
+    | 'LIMIT_EXCEEDED'
+    | 'INVALID_REQUEST'
+    | 'NOT_A_NUMBER'
+    | 'RATE_LIMITED'
+    | 'UNAVAILABLE'
+    | (string & {});
+
+  export interface StoreErrorParameters {
+    limit?: 'value_size' | 'key_size' | 'ttl' | 'keys_per_get' | 'kv_storage' | (string & {});
+    /** Seconds until another attempt. The runtime has no timers. */
+    retry_after?: number;
+    [key: string]: unknown;
+  }
+
+  /** Thrown by `cache.*` when the store refuses a call. A miss is `null`/`false`, never an error. */
+  export class CacheError extends Error {
+    readonly type: StoreErrorType;
+    readonly description: string;
+    readonly parameters?: StoreErrorParameters;
+  }
+
+  /** Thrown by `kv.*` when the store refuses a call. A miss is `null`/`false`, never an error. */
+  export class KvError extends Error {
+    readonly type: StoreErrorType;
+    readonly description: string;
+    readonly parameters?: StoreErrorParameters;
+  }
+
+  // ---- Background tasks ----
+
+  export type TaskErrorType =
+    | 'TASK_NOT_FOUND'
+    | 'LIMIT_EXCEEDED'
+    | 'AT_MILLISECONDS'
+    | (string & {});
+
+  /** Thrown by `tasks.enqueue` when the platform refuses a task. */
+  export class TaskError extends Error {
+    readonly type: TaskErrorType;
+    readonly description: string;
+    readonly parameters?: Record<string, unknown>;
+  }
+
+  export type EnqueueOptions =
+    | {
+        /** Whole seconds from now (>= 0, at most 24 hours). Mutually exclusive with `at`. */
+        delay?: number;
+        at?: never;
+      }
+    | {
+        /** Unix seconds (not `Date.now()` ms) or a `Date` (at most 24 hours ahead). Mutually exclusive with `delay`. */
+        at?: number | Date;
+        delay?: never;
+      };
+
+  type IsUnknownRecord<T extends object> =
+    string extends keyof T ? (unknown extends T[string & keyof T] ? true : false) : false;
+
+  type TaskObject<T extends object> = T & (
+    [Extract<T, readonly unknown[] | Date | Unsupported | PromiseLike<unknown>>] extends [never]
+      ? IsUnknownRecord<T> extends true
+        ? unknown
+        : [T] extends [Serializable<T>] ? unknown : NoInfer<Serializable<T>>
+      : never
+  );
+
+  export interface Tasks {
+    /**
+     * Enqueues a deployed `tasks/<name>.js` module immediately with `{}` as input.
+     * Resolves once accepted by the queue; malformed arguments reject with `TypeError`.
+     */
+    enqueue(name: string): Promise<void>;
+    /**
+     * Enqueues a deployed `tasks/<name>.js` module.
+     * `input` must be a JSON-serializable object (pass `{}` when only setting timing options).
+     * Resolves once accepted by the queue; malformed arguments reject with `TypeError`.
+     * At most 24 hours ahead and 10 enqueues per invocation. Runs at most once; no automatic retries.
+     */
+    enqueue<Input extends object>(
+      name: string,
+      input: TaskObject<Input>,
+      options?: EnqueueOptions,
+    ): Promise<void>;
+  }
+
+  export const tasks: Tasks;
 }
 
 declare module 'sdk/api' {
@@ -200,6 +498,37 @@ declare module 'sdk/api' {
 declare module 'sdk/fetch' {
   export { fetch, FormData, InputFile } from 'sdk';
   export type { Fetch, FetchInit, FetchResponse, FetchHeaders, FetchBody } from 'sdk';
+}
+
+declare module 'sdk/cache' {
+  export { cache, CacheError } from 'sdk';
+  export type {
+    Cache,
+    StoreValue,
+    StoreWriteOptions,
+    CompareAndSwapResult,
+    StoreErrorType,
+    StoreErrorParameters,
+  } from 'sdk';
+}
+
+declare module 'sdk/kv' {
+  export { kv, KvError } from 'sdk';
+  export type {
+    Kv,
+    KvReadOptions,
+    StoreValue,
+    StoreWriteOptions,
+    StoreListOptions,
+    CompareAndSwapResult,
+    StoreErrorType,
+    StoreErrorParameters,
+  } from 'sdk';
+}
+
+declare module 'sdk/tasks' {
+  export { tasks, TaskError } from 'sdk';
+  export type { Tasks, EnqueueOptions, TaskErrorType } from 'sdk';
 }
 
 /**
@@ -273,6 +602,8 @@ declare module 'sdk/db' {
   export function numeric(name?: string): Column<number>;
   /** Takes and returns `Uint8Array`. */
   export function blob(name?: string, opts?: { mode?: 'bytes' }): Column<Uint8Array>;
+  /** Stores JSON in a BLOB column; same conversion as `json()`. */
+  export function blob<T = unknown>(name: string | undefined, opts: { mode: 'json' }): Column<T>;
   /** INTEGER 0/1, read as `true` / `false`. */
   export function boolean(name?: string): Column<boolean>;
   /**
@@ -307,6 +638,8 @@ declare module 'sdk/db' {
   export interface Index extends TableExtra {
     /** Makes it a partial index. */
     where(condition: SQL): Index;
+    /** Marks the index for dropping on `migrate`. Terminal. */
+    deprecated(reason: string): TableExtra;
   }
 
   /**

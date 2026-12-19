@@ -1,9 +1,9 @@
 // Type-level checks for the sdk typings; never built or run.
-import { api, db, fetch, InputFile, BotApiError } from 'sdk';
-import { eq, and, desc, count, type InferSelect, type InferInsert } from 'sdk/db';
+import { api, db, fetch, cache, kv, InputFile, BotApiError } from 'sdk';
+import { table, blob, index, eq, and, desc, count, type InferSelect, type InferInsert } from 'sdk/db';
 import { session, type Context, type SessionFlavor } from 'grammy';
 import { defineHandler } from '@grammyjs/tgcloud';
-import { createBot, dbStorage } from '@grammyjs/tgcloud/grammy';
+import { createBot, dbStorage, kvStorage } from '@grammyjs/tgcloud/grammy';
 import { todos, sessions } from '../schema.js';
 
 type Equals<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -46,6 +46,46 @@ export async function check() {
 
   const bot = createBot<Context & SessionFlavor<{ count: number }>>();
   bot.use(session({ initial: () => ({ count: 0 }), storage: dbStorage(sessions) }));
+  bot.use(session({ initial: () => ({ count: 0 }), storage: kvStorage({ prefix: 'sess:', ttl: 600, consistent: true }) }));
+
+  // Standalone zero-config kvStorage() must compile without TS2589 recursion errors.
+  const defaultStorage = kvStorage();
+  await defaultStorage.write('k', { step: 1 });
+
+  // kvStorage rejects non-JSON-round-trippable session types.
+  interface SessionShape { step: number; email: string | null; note?: string }
+  kvStorage<SessionShape>();
+  // @ts-expect-error Date does not survive a JSON round-trip
+  kvStorage<Date>();
+  // @ts-expect-error bigint is rejected for kvStorage sessions
+  kvStorage<bigint>();
+  // @ts-expect-error Map cannot be stored in kv
+  kvStorage<Map<string, number>>();
+  // @ts-expect-error undefined array elements turn into null in JSON
+  kvStorage<{ items: (string | undefined)[] }>();
+  // @ts-expect-error top-level null cannot be written to kv
+  await defaultStorage.write('x', null);
+
+  // DB drift checks: JSON BLOB column and terminal index deprecation.
+  const blobTable = table('blobs', {
+    meta: blob<{ v: number }>('meta', { mode: 'json' }).notNull(),
+    raw: blob('raw'),
+  }, (t) => ({
+    oldIdx: index('idx_old').on(t.raw).deprecated('replaced'),
+    // @ts-expect-error deprecated() on Index is terminal
+    badIdx: index('idx_bad').on(t.raw).deprecated('replaced').where(eq(t.raw, new Uint8Array())),
+  }));
+  assertType<Equals<InferSelect<typeof blobTable>, { meta: { v: number }; raw: Uint8Array | null }>>();
+  // @ts-expect-error invalid blob mode
+  blob('bad', { mode: 'text' });
+
+  // Caching a nullable database row directly must work (nested nulls + Date).
+  const todoRow = await db.select().from(todos).where(eq(todos.id, 1)).get();
+  if (todoRow) {
+    await cache.set('todo:1', todoRow, { ttl: 60 });
+    await kv.set('todo:1', todoRow);
+  }
+
   defineHandler('callback_query', (q) => q.data?.toUpperCase());
   // @ts-expect-error a Message has no `data`
   defineHandler('message', (m) => m.data);
