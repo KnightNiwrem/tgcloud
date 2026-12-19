@@ -77,3 +77,58 @@ export function defineEndpoint<Input extends object = Record<string, unknown>, O
 ): Endpoint<Input, Output> {
   return fn;
 }
+
+/** One firing of a schedule declared in `tgcloud.jsonc`. */
+export interface TaskScheduleInfo {
+  name: string;
+  /** Nominal scheduled minute, in Unix seconds. */
+  time: number;
+}
+
+/** Metadata supplied by the platform task queue. All timestamps are in Unix seconds. */
+export interface TaskInfo {
+  /** Module name without `tasks/` or its extension. */
+  name: string;
+  enqueued_at: number;
+  /** Earliest scheduled execution time. The task may start later under load. */
+  run_at: number;
+  schedule?: TaskScheduleInfo;
+}
+
+/** Second argument of a background task. */
+export interface TaskContext {
+  task: TaskInfo;
+}
+
+type InvalidTaskInput =
+  | readonly unknown[]
+  | Function
+  | Date
+  | ArrayBuffer
+  | ArrayBufferView
+  | ReadonlyMap<unknown, unknown>
+  | ReadonlySet<unknown>
+  | PromiseLike<unknown>;
+
+/** A background task function. `Input` describes the decoded JSON object (`{}` when omitted). */
+export type Task<Input extends object = Record<string, unknown>> =
+  [Extract<Input, InvalidTaskInput>] extends [never]
+    ? (input: Input, ctx: TaskContext) => void | Promise<void>
+    : never;
+
+/**
+ * Declares a background task. Use it as the default export of
+ * `src/tasks/<name>.ts`; invoke it with `tasks.enqueue('<name>', input)` from
+ * `sdk` or from a cron schedule in `tgcloud.jsonc`. Names: letters, digits and
+ * `_`, not starting with a digit.
+ *
+ * `Input` is only a type: validate untrusted or evolving payloads before
+ * trusting them (waiting tasks run the code deployed when they start). The
+ * platform ignores any return value; await all side effects. For manual
+ * `tgcloud run tasks/<name>`, pass `--ctx` if the task reads `ctx.task`.
+ */
+export function defineTask<Input extends object = Record<string, unknown>>(
+  fn: Task<Input>,
+): Task<Input> {
+  return fn;
+}

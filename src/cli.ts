@@ -4,25 +4,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { builtinModules } from 'node:module';
 import { parseArgs } from 'node:util';
-import { add, ENDPOINT_NAME, init, InitError } from './init.js';
+import { add, init, InitError, isAllowedOutput, MODULE_IDENTIFIER, readManifest } from './init.js';
 
 const USAGE = `Usage:
   tgcloud-grammy init [--github-actions]                  set up TypeScript + grammY in this folder
                                                           (--github-actions: deploy on every push to main)
   tgcloud-grammy add <dir>/<name>... [--src src]         \`tgcloud add\` for src/: writes the TypeScript starter of
-                                                          handlers/<update_type>, endpoints/<name> or lib/<path>
+                                                          handlers/<update_type>, endpoints/<name>, tasks/<name> or lib/<path>
   tgcloud-grammy build [--src src] [--out tgcloud] [--minify]
                                                           (--minify: your code too; npm packages always are)
 
 Compiles a TypeScript bot into the plain-JS modules the tgcloud CLI deploys:
   src/handlers/<update_type>.ts  -> tgcloud/handlers/<update_type>.js
   src/endpoints/<name>.ts        -> tgcloud/endpoints/<name>.js
+  src/tasks/<name>.ts            -> tgcloud/tasks/<name>.js
   src/lib/**/*.ts                -> tgcloud/lib/**/*.js (the files your modules import)
   src/schema.ts                  -> tgcloud/schema.js
   npm packages                   -> tgcloud/lib/vendor/<package>.js
 Then deploy with \`npx tgcloud push\`.`;
 
-const CODE_DIRS = ['handlers', 'endpoints', 'lib'];
+const CODE_DIRS = ['handlers', 'endpoints', 'tasks', 'lib'];
 const MANIFEST = '.tgcloud-grammy.json';
 // `import "__tgcloud_grammy__:lib/bot.js"`: an import of that output file, made
 // relative to each importer once every output's location is known.
@@ -31,6 +32,8 @@ const PLACEHOLDER = '__tgcloud_grammy__:';
 const HANDLER_TYPE = /(?:\btoHandler\s*\([^,()]*,|\bdefineHandler\s*\()\s*['"`](\w+)['"`]/g;
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs'];
 const SOURCE_EXT = new RegExp(`\\.(${EXTENSIONS.join('|')})$`);
+const SCHEMA_FILE = new RegExp(`^schema\\.(${EXTENSIONS.join('|')})$`);
+const isDecl = (name: string) => /\.d\.m?ts$/.test(name);
 
 class BuildError extends Error {}
 
@@ -62,15 +65,56 @@ function usedVendorNames(outputs: Map<string, string>, specs: string[]): Map<str
   return used;
 }
 
-function listSources(dir: string): string[] {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir, { withFileTypes: true })
-    .filter((e) => e.isFile() && SOURCE_EXT.test(e.name) && !e.name.endsWith('.d.ts'))
-    .map((e) => path.join(dir, e.name));
+function findNestedSource(dir: string): string | undefined {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      const nested = findNestedSource(full);
+      if (nested) return nested;
+    } else if (e.isFile() && SOURCE_EXT.test(e.name) && !isDecl(e.name)) {
+      return full;
+    }
+  }
 }
 
-function findSchema(srcDir: string): string | undefined {
-  return EXTENSIONS.map((ext) => path.join(srcDir, `schema.${ext}`)).find((f) => fs.existsSync(f));
+function listSources(dir: string, entryDir: string, optsSrc: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const files: string[] = [];
+  const seen = new Map<string, string>();
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      const nested = findNestedSource(full);
+      if (nested) {
+        const rel = path.relative(dir, nested).split(path.sep).join('/');
+        throw new BuildError(
+          `${optsSrc}/${entryDir}/${rel} is nested inside a flat entry directory. ` +
+          `Move it to ${optsSrc}/${entryDir}/${path.basename(nested)} or put shared code in ${optsSrc}/lib/.`,
+        );
+      }
+      continue;
+    }
+    if (!e.isFile() || !SOURCE_EXT.test(e.name) || isDecl(e.name)) continue;
+    const stem = e.name.replace(SOURCE_EXT, '');
+    const prev = seen.get(stem);
+    if (prev) {
+      throw new BuildError(
+        `${optsSrc}/${entryDir}/${prev} and ${optsSrc}/${entryDir}/${e.name} both compile to ${entryDir}/${stem}.js. Keep only one.`,
+      );
+    }
+    seen.set(stem, e.name);
+    files.push(full);
+  }
+  return files;
+}
+
+function findSchema(srcDir: string, optsSrc: string): string | undefined {
+  const matches = EXTENSIONS.map((ext) => path.join(srcDir, `schema.${ext}`)).filter((f) => fs.existsSync(f));
+  if (matches.length > 1) {
+    const names = matches.map((f) => `${optsSrc}/${path.basename(f)}`).join(' and ');
+    throw new BuildError(`${names} both compile to schema.js. Keep only one.`);
+  }
+  return matches[0];
 }
 
 /**
@@ -80,8 +124,10 @@ function findSchema(srcDir: string): string | undefined {
  */
 function outputPath(srcDir: string, file: string): string | undefined {
   const rel = path.relative(srcDir, file).split(path.sep).join('/');
-  if (!SOURCE_EXT.test(rel) || rel.endsWith('.d.ts')) return;
-  if (/^(handlers|endpoints)\/[^/]+$|^lib\/|^schema\.[^/]+$/.test(rel)) return rel.replace(SOURCE_EXT, '.js');
+  if (!SOURCE_EXT.test(rel) || isDecl(rel)) return;
+  if (/^(handlers|endpoints|tasks)\/[^/]+$|^lib\//.test(rel) || SCHEMA_FILE.test(rel)) {
+    return rel.replace(SOURCE_EXT, '.js');
+  }
 }
 
 // Module names on the platform: keep to letters, digits, `_`, `-` and `/`.
@@ -110,9 +156,10 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
   const srcDir = path.resolve(opts.src);
   const outDir = path.resolve(opts.out);
 
-  const handlers = listSources(path.join(srcDir, 'handlers'));
-  const endpoints = listSources(path.join(srcDir, 'endpoints'));
-  const entries = [...handlers, ...endpoints];
+  const handlers = listSources(path.join(srcDir, 'handlers'), 'handlers', opts.src);
+  const endpoints = listSources(path.join(srcDir, 'endpoints'), 'endpoints', opts.src);
+  const tasks = listSources(path.join(srcDir, 'tasks'), 'tasks', opts.src);
+  const entries = [...handlers, ...endpoints, ...tasks];
   // The platform routes by file name, so handlers/message.ts with toHandler(bot, 'callback_query')
   // would get messages typed as callback queries. ponytail: a source regex, misses aliased imports.
   for (const file of handlers) {
@@ -125,13 +172,19 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
   }
   for (const file of endpoints) {
     const name = path.basename(file).replace(SOURCE_EXT, '');
-    if (!ENDPOINT_NAME.test(name)) {
+    if (!MODULE_IDENTIFIER.test(name)) {
       throw new BuildError(`Endpoint name "${name}" is invalid: use letters, digits and _, not starting with a digit.`);
     }
   }
-  const schema = findSchema(srcDir);
+  for (const file of tasks) {
+    const name = path.basename(file).replace(SOURCE_EXT, '');
+    if (!MODULE_IDENTIFIER.test(name)) {
+      throw new BuildError(`Task name "${name}" is invalid: use letters, digits and _, not starting with a digit.`);
+    }
+  }
+  const schema = findSchema(srcDir, opts.src);
   if (!entries.length && !schema) {
-    throw new BuildError(`Nothing to build: no ${opts.src}/handlers/*.ts, ${opts.src}/endpoints/*.ts or ${opts.src}/schema.ts.`);
+    throw new BuildError(`Nothing to build: no ${opts.src}/handlers/*.ts, ${opts.src}/endpoints/*.ts, ${opts.src}/tasks/*.ts or ${opts.src}/schema.ts.`);
   }
 
   const common: esbuild.BuildOptions = {
@@ -158,7 +211,16 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
     if (dynamic.length) {
       throw new BuildError(`The tgcloud runtime does not support dynamic import(). Use static imports instead:\n${dynamic.join('\n')}`);
     }
-    for (const f of result.outputFiles ?? []) outputs.set(path.relative(outDir, f.path).split(path.sep).join('/'), f.text);
+    for (const f of result.outputFiles ?? []) {
+      const rel = path.relative(outDir, f.path).split(path.sep).join('/');
+      if (!isAllowedOutput(outDir, rel)) {
+        throw new BuildError(`Unsupported build output "${rel}": only .js modules under handlers/, endpoints/, tasks/, lib/ and schema.js can be deployed.`);
+      }
+      if (outputs.has(rel)) {
+        throw new BuildError(`Output collision: multiple build inputs map to ${rel}. Rename or move the conflicting file in ${opts.src}/.`);
+      }
+      outputs.set(rel, f.text);
+    }
   };
 
   // Your modules keep their own files (src/lib/bot.ts -> lib/bot.js) and import
@@ -185,7 +247,7 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
           vendor.set(args.path, r.path);
           return { path: PLACEHOLDER + vendorFile(args.path), external: true };
         }
-        // ponytail: other files (outside src/{handlers,endpoints,lib}) are copied into each
+        // ponytail: other files (outside src/{handlers,endpoints,tasks,lib}) are copied into each
         // importer, so one imported by two modules exists twice; move it into src/lib/ if that matters.
       });
     },
@@ -198,6 +260,18 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
       let found: number;
       do {
         found = sources.size;
+        const targets = new Map<string, string>();
+        for (const file of sources) {
+          const outRel = outputPath(srcDir, file);
+          if (!outRel) continue;
+          const prev = targets.get(outRel);
+          if (prev && prev !== file) {
+            const relA = `${opts.src}/${path.relative(srcDir, prev).split(path.sep).join('/')}`;
+            const relB = `${opts.src}/${path.relative(srcDir, file).split(path.sep).join('/')}`;
+            throw new BuildError(`${relA} and ${relB} both compile to ${outRel}. Keep only one.`);
+          }
+          targets.set(outRel, file);
+        }
         result = await esbuild.build({
           ...common,
           entryPoints: [...sources],
@@ -210,13 +284,17 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
       collect(result);
     }
     if (vendor.size) {
-      const used = usedVendorNames(outputs, [...vendor.keys()]);
       const files = new Map<string, string>();
       for (const spec of vendor.keys()) {
-        const clash = files.get(vendorFile(spec));
-        if (clash) throw new BuildError(`Packages "${clash}" and "${spec}" would both be written to ${vendorFile(spec)}.`);
-        files.set(vendorFile(spec), spec);
+        const outFile = vendorFile(spec);
+        if (outputs.has(outFile)) {
+          throw new BuildError(`Output collision: package "${spec}" and a source file in ${opts.src}/ both map to ${outFile}. Rename or move the source file.`);
+        }
+        const clash = files.get(outFile);
+        if (clash) throw new BuildError(`Packages "${clash}" and "${spec}" would both be written to ${outFile}.`);
+        files.set(outFile, spec);
       }
+      const used = usedVendorNames(outputs, [...vendor.keys()]);
       // One pass for all packages, so code they share (grammY, used by both
       // \`grammy\` and \`@grammyjs/tgcloud/grammy\`) exists once: one copy, one instanceof.
       // Each entry re-exports only the names your code imports, so the rest of
@@ -271,18 +349,19 @@ async function build(opts: { src: string; out: string; minify?: boolean }): Prom
   // Never delete files this tool did not write: `push` mirrors tgcloud/ to the
   // cloud, so a stray hand-written module would silently disappear there too.
   const manifestPath = path.join(outDir, MANIFEST);
-  const previous: string[] = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) : [];
-  const foreign = existingOutputs(outDir).filter((f) => !previous.includes(f));
+  const previousPaths = readManifest(manifestPath, outDir, opts.out, BuildError);
+  const foreign = existingOutputs(outDir).filter((f) => !previousPaths.includes(f));
   if (foreign.length) {
     throw new BuildError(
       `${opts.out}/ has modules tgcloud-grammy did not generate:\n  ${foreign.join('\n  ')}\n` +
       `Move their code into ${opts.src}/ (as .ts) or delete them, then build again.`,
     );
   }
-  for (const f of previous) {
+  for (const f of previousPaths) {
     fs.rmSync(path.join(outDir, f), { force: true });
     // Drop folders that became empty (e.g. lib/vendor/<package>/ after a package is removed).
     for (let dir = path.dirname(path.join(outDir, f)); dir.startsWith(outDir + path.sep); dir = path.dirname(dir)) {
+      if (!fs.existsSync(dir)) continue;
       if (fs.readdirSync(dir).length) break;
       fs.rmdirSync(dir);
     }
